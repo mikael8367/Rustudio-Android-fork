@@ -15,7 +15,6 @@ import java.nio.charset.StandardCharsets;
 
 /** Background, process-scoped logcat capture. No access to other apps' logs. */
 final class SessionLog {
-    private static final long MAX_BYTES = 16L * 1024L * 1024L;
     private static boolean started;
 
     static synchronized void start(Context context) {
@@ -54,21 +53,14 @@ final class SessionLog {
                 byte[] header = "Rustudio session log. May contain private information.\n".getBytes(StandardCharsets.UTF_8);
                 out.write(header);
                 out.flush();
-                logcat = new ProcessBuilder("logcat", "-v", "threadtime", "--pid=" + android.os.Process.myPid(), "-T", "1000")
+                logcat = new ProcessBuilder("logcat", "-b", "all", "-v", "threadtime", "--pid=" + android.os.Process.myPid(), "-T", "1000")
                         .redirectErrorStream(true).start();
                 try (BufferedReader reader = new BufferedReader(new InputStreamReader(logcat.getInputStream(), StandardCharsets.UTF_8))) {
-                    long written = header.length;
                     String line;
                     while ((line = reader.readLine()) != null) {
                         byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
-                        if (written + bytes.length > MAX_BYTES) {
-                            out.write("\nSession log limit reached; further lines not recorded.\n".getBytes(StandardCharsets.UTF_8));
-                            out.flush();
-                            break;
-                        }
                         out.write(bytes);
                         out.flush();
-                        written += bytes.length;
                     }
                 }
             }
