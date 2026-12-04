@@ -2143,6 +2143,13 @@ impl Document {
 
     /// Changes a property without recording undo (live preview while dragging).
     pub fn set_prop_live(&mut self, r: Ref, name: Ustr, value: Variant) {
+        // Snapped drags often repeat an identical transform for many frames.
+        // These three properties have no mirrored companion property.
+        if matches!(name.as_str(), "CFrame" | "Size" | "WorldPivotData")
+            && self.dom.get_by_ref(r).is_some_and(|i| i.properties.get(&name) == Some(&value))
+        {
+            return;
+        }
         let twin = self.dom.get_by_ref(r).and_then(|inst| {
             let class = inst.class.as_str();
             screen_insets_twin(class, name.as_str(), &value)
@@ -4486,6 +4493,20 @@ fn normalize_composite_inner(tag: &str, inner: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_transform_skips_identical_values_but_marks_changes() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.insert(ws, new_part("Part", 1, glam::Vec3::ZERO, glam::Vec3::ONE, [1, 2, 3]));
+        let name = ustr("CFrame");
+        let value = doc.dom.get_by_ref(part).unwrap().properties.get(&name).unwrap().clone();
+        let revision = doc.revision;
+        doc.set_prop_live(part, name, value);
+        assert_eq!(doc.revision, revision);
+        doc.set_prop_live(part, ustr("Size"), Variant::Vector3(crate::math::rv3(glam::Vec3::splat(2.0))));
+        assert!(doc.revision > revision);
+    }
 
     #[test]
     fn idle_queries_keep_spatial_marks_through_unrelated_journal_churn() {
