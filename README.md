@@ -38,16 +38,16 @@ Rustudio is very much a beta/prototype on Android, but provides a portable Roblo
 
 ## Download & Install
 
-Prebuilt APKs are available on the [Releases page](https://github.com/GoyDevv/Rustudio-Android/releases). The universal APK carries `arm64-v8a` (64-bit phones and tablets), `armeabi-v7a` (32-bit ARM devices), `x86_64` (emulators and Chromebooks) and `x86` (32-bit x86 emulators and devices); Android installs the best match for the device.
+Prebuilt APKs for this fork are published on the [Rustudio-Android-fork Releases page](https://github.com/mikael8367/Rustudio-Android-fork/releases). Choose the APK for your device ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`, or `x86`); install a universal APK only when one is listed for that release.
 
 ### Installing the APK
 
-- **On Device:** Download `rustudio-android-arm64-v8a.apk` to your phone or tablet and open it to install.
+- **On Device:** Download the APK matching your device ABI from the Releases page and open it to install.
 - **Via ADB:**
   ```bash
-  adb install rustudio-android-arm64-v8a.apk
+  adb install <path-to-downloaded-apk>
   ```
-- For Android emulators on PC, install `rustudio-android-x86_64.apk` (or the universal APK, which also covers 32-bit `x86` images).
+- For Android emulators, select the APK matching the emulator ABI (`x86_64` or `x86`).
 
 
 ### Building from Source
@@ -88,10 +88,6 @@ Detailed instructions for Android NDK/SDK setup, touch input architecture, and d
 ## Signing in
 
 Everything works signed out. To open your cloud places or load private assets, sign in with your Roblox session: tap the account button at the top right and choose **Sign in with your browser** (rustudio displays a code that you confirm on roblox.com in your mobile browser) or supply a `.ROBLOSECURITY` cookie. Details are in [docs/AUTH.md](docs/AUTH.md).
-
-## Credits & Acknowledgements
-
-- See [CREDITS.md](CREDITS.md) for full asset attributions, licenses, and vendored crate references.
 
 ## Contributing
 
