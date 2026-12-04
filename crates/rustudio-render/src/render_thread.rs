@@ -117,14 +117,15 @@ fn submit_with_held(queue: &wgpu::Queue, bufs: Vec<wgpu::CommandBuffer>, after: 
     let held = std::mem::take(&mut h.bufs);
     let afters = std::mem::take(&mut h.after);
     drop(h);
-    let all = match held_queue {
+    match held_queue {
         Some(q) if q != *queue => {
             q.submit(held);
-            bufs
+            queue.submit(bufs);
         }
-        _ => held.into_iter().chain(bufs).collect(),
-    };
-    queue.submit(all);
+        _ => {
+            queue.submit(held.into_iter().chain(bufs));
+        }
+    }
     afters.into_iter().chain(after).for_each(|a| a());
 }
 
