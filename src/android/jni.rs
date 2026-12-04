@@ -634,7 +634,7 @@ fn copy_content_uri_to_writer_inner(
     // Allocate buffers before opening the provider stream so allocation
     // failures cannot leak an already-open stream.
     const CHUNK_SIZE: usize = 64 * 1024;
-    let chunk = env.new_byte_array(CHUNK_SIZE as i32)?;
+    let chunk = env.new_byte_array(CHUNK_SIZE)?;
     let mut jni_buf = vec![0i8; CHUNK_SIZE];
     let mut transfer_buf = vec![0u8; CHUNK_SIZE];
     let stream = env
