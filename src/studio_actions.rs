@@ -853,6 +853,9 @@ impl Editor {
             a if a.starts_with("toolbox:") => self.toolbox_action(a),
             "about" => self.ui.about = true,
             "logs_folder" => {
+                #[cfg(target_os = "android")]
+                self.open_logs_viewer();
+                #[cfg(not(target_os = "android"))]
                 if let Err(error) = rustudio_core::diagnostics::open_folder() {
                     self.error(format!("Could not open the logs folder: {error}"));
                 }
@@ -1561,8 +1564,266 @@ impl Editor {
         rustudio_core::rustudio_settings::tick();
     }
 
+    /// Accept only app-generated diagnostic log basenames, never user paths.
+    #[cfg(target_os = "android")]
+    fn valid_log_filename(name: &str) -> bool {
+        name.len() <= 128
+            && name.starts_with("rustudio-")
+            && name.ends_with(".log")
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    }
+
+    /// Opens an in-app, read-only view of logs stored in the app-private cache.
+    #[cfg(target_os = "android")]
+    fn open_logs_viewer(&mut self) {
+        self.ui.logs_viewer_open = true;
+        self.refresh_logs_viewer_files();
+        let current = rustudio_core::diagnostics::path()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| Self::valid_log_filename(name))
+            .map(str::to_owned);
+        self.ui.logs_viewer_selected = current
+            .filter(|name| self.ui.logs_viewer_files.iter().any(|item| item == name))
+            .or_else(|| self.ui.logs_viewer_files.first().cloned());
+        self.load_selected_log();
+    }
+
+    /// Enumerates at most the newest 100 regular log files; never follows links.
+    #[cfg(target_os = "android")]
+    fn refresh_logs_viewer_files(&mut self) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        use std::time::SystemTime;
+
+        const MAX_LOG_FILES: usize = 100;
+        let dir = rustudio_core::paths::cache().join("rustudio").join("logs");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.ui.logs_viewer_files.clear();
+                self.ui.logs_viewer_error = None;
+                return;
+            }
+            Err(error) => {
+                self.ui.logs_viewer_files.clear();
+                self.ui.logs_viewer_error = Some(format!("Could not list logs: {error}"));
+                return;
+            }
+        };
+
+        // Keep only the newest 100 names in memory even if the cache contains
+        // many old or unexpected entries.
+        let mut files: BinaryHeap<Reverse<(SystemTime, String)>> = BinaryHeap::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| Self::valid_log_filename(name)) else {
+                continue;
+            };
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push(Reverse((modified, name.to_owned())));
+            if files.len() > MAX_LOG_FILES {
+                files.pop();
+            }
+        }
+        let mut files: Vec<_> = files.into_iter().map(|Reverse(entry)| entry).collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        self.ui.logs_viewer_files = files.into_iter().map(|(_, name)| name).collect();
+        self.ui.logs_viewer_error = None;
+    }
+
+    /// Reads a bounded tail, uses O_NOFOLLOW, and rejects non-regular files.
+    #[cfg(target_os = "android")]
+    fn load_selected_log(&mut self) {
+        const MAX_DISPLAY_BYTES: u64 = 128 * 1024;
+        const MAX_ALLOWED_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_DISPLAY_LINES: usize = 2000;
+        const MAX_LINE_BYTES: usize = 2048;
+
+        let Some(name) = self.ui.logs_viewer_selected.as_deref() else {
+            self.ui.logs_viewer_text = "No diagnostic logs found.".into();
+            return;
+        };
+        if !Self::valid_log_filename(name) {
+            self.ui.logs_viewer_error = Some("Invalid log filename.".into());
+            self.ui.logs_viewer_text.clear();
+            return;
+        }
+
+        let path = rustudio_core::paths::cache()
+            .join("rustudio")
+            .join("logs")
+            .join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK is ignored for regular files; it prevents a path swapped
+        // to a FIFO between enumeration and open from freezing the UI thread.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+
+        let result = (|| -> std::io::Result<String> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = options.open(path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "log is not a regular file",
+                ));
+            }
+            if metadata.len() > MAX_ALLOWED_FILE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "log exceeds the 8 MiB safety limit",
+                ));
+            }
+            let start = metadata.len().saturating_sub(MAX_DISPLAY_BYTES);
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::with_capacity(metadata.len().min(MAX_DISPLAY_BYTES) as usize);
+            file.take(MAX_DISPLAY_BYTES).read_to_end(&mut bytes)?;
+            if start > 0 {
+                if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
+                    bytes.drain(..=newline);
+                }
+                // If a malformed or externally edited log contains one
+                // oversized line, keep its tail instead of displaying nothing.
+            }
+
+            let decoded = String::from_utf8_lossy(&bytes);
+            let mut text = String::with_capacity(bytes.len().min(MAX_DISPLAY_BYTES as usize) + 96);
+            if start > 0 {
+                text.push_str("[Showing the latest 128 KiB; earlier log content omitted]\n");
+            }
+            for (index, line) in decoded.lines().take(MAX_DISPLAY_LINES).enumerate() {
+                if index > 0 {
+                    text.push('\n');
+                }
+                let end = line
+                    .char_indices()
+                    .take_while(|(offset, _)| *offset < MAX_LINE_BYTES)
+                    .last()
+                    .map(|(offset, ch)| offset + ch.len_utf8())
+                    .unwrap_or(0);
+                text.push_str(&line[..end]);
+                if line.len() > MAX_LINE_BYTES {
+                    text.push_str(" … [line truncated]");
+                }
+            }
+            if decoded.lines().count() > MAX_DISPLAY_LINES {
+                text.push_str("\n[Additional lines omitted]");
+            }
+            Ok(text)
+        })();
+
+        match result {
+            Ok(text) => {
+                self.ui.logs_viewer_text = if text.is_empty() {
+                    "(The selected log is empty.)".into()
+                } else {
+                    text
+                };
+                self.ui.logs_viewer_error = None;
+            }
+            Err(error) => {
+                self.ui.logs_viewer_text.clear();
+                self.ui.logs_viewer_error = Some(format!("Could not read log: {error}"));
+            }
+        }
+    }
+
+    /// Renders the Android log browser without exporting or sharing file contents.
+    #[cfg(target_os = "android")]
+    pub fn logs_viewer_ui(&mut self, ctx: &egui::Context) {
+        if !self.ui.logs_viewer_open {
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 24.0).max(220.0).min(720.0);
+        let height = (screen.height() - 48.0).max(180.0).min(560.0);
+        let mut open = self.ui.logs_viewer_open;
+        let mut refresh = false;
+        let mut selected = self.ui.logs_viewer_selected.clone();
+        egui::Window::new("Rustudio Logs")
+            .id(egui::Id::new("rustudio_logs_viewer"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([width, height])
+            .min_size([220.0, 160.0])
+            .max_size([720.0, 560.0])
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Private diagnostic logs · read-only");
+                    if ui.button("Refresh").clicked() {
+                        refresh = true;
+                    }
+                });
+                if let Some(error) = &self.ui.logs_viewer_error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                if self.ui.logs_viewer_files.is_empty() {
+                    ui.label("No diagnostic logs found in the app cache.");
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("File:");
+                        egui::ComboBox::from_id_salt("rustudio_logs_file_picker")
+                            .selected_text(selected.as_deref().unwrap_or("Choose a log"))
+                            .show_ui(ui, |ui| {
+                                for name in &self.ui.logs_viewer_files {
+                                    ui.selectable_value(
+                                        &mut selected,
+                                        Some(name.clone()),
+                                        name.as_str(),
+                                    );
+                                }
+                            });
+                    });
+                    egui::ScrollArea::both()
+                        .id_salt("rustudio_logs_contents")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.ui.logs_viewer_text).monospace(),
+                                )
+                                .selectable(true),
+                            );
+                        });
+                }
+            });
+
+        self.ui.logs_viewer_open = open;
+        if refresh {
+            self.refresh_logs_viewer_files();
+            if !self
+                .ui
+                .logs_viewer_files
+                .iter()
+                .any(|name| Some(name) == selected.as_ref())
+            {
+                selected = self.ui.logs_viewer_files.first().cloned();
+            }
+            self.ui.logs_viewer_selected = selected;
+            self.load_selected_log();
+        } else if selected != self.ui.logs_viewer_selected {
+            self.ui.logs_viewer_selected = selected;
+            self.load_selected_log();
+        }
+    }
+
     /// File > About rustudio.
     pub fn about_ui(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "android")]
+        self.logs_viewer_ui(ctx);
         if !self.ui.about {
             return;
         }
