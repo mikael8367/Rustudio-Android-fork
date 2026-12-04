@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: android-apk-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep tag runs for the same ref serialized; never cancel an active publication.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -641,9 +642,55 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           shopt -s nullglob
           FILES=(dist/rustudio-v${{ steps.ver.outputs.version }}-*-release.apk dist/SHA256SUMS-android.txt)
-          test "${#FILES[@]}" -ge 6 || { echo "ERROR: expected 5 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; exit 1; }
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${FILES[@]}" --clobber
+          test "${#FILES[@]}" -eq 6 || { echo "::error::Expected exactly 5 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; exit 1; }
+          for file in "${FILES[@]}"; do
+            test -f "$file" || { echo "::error::Missing release asset: $file"; exit 1; }
+          done
+
+          # Distinguish a missing release (HTTP 404) from authentication,
+          # network and API failures. Never create on an ambiguous error.
+          CREATED_DRAFT=false
+          if RESPONSE=$(gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1); then
+            : # Existing release; never alter its draft/published state.
+          elif printf '%s\n' "$RESPONSE" | grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)'; then
+            gh release create "$TAG" --title "Rustudio $TAG" --generate-notes --draft
+            CREATED_DRAFT=true
           else
-            gh release create "$TAG" "${FILES[@]}" --title "Rustudio $TAG" --generate-notes
+            echo "::error::Could not check release $TAG; refusing to create or upload"
+            printf '%s\n' "$RESPONSE"
+            exit 1
+          fi
+
+          ASSET_NAMES="$RUNNER_TEMP/release-asset-names.txt"
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$ASSET_NAMES" || {
+            echo "::error::Could not list existing assets for release $TAG; refusing to upload"
+            exit 1
+          }
+          CONFLICTS=()
+          for file in "${FILES[@]}"; do
+            name="${file##*/}"
+            if grep -Fxq -- "$name" "$ASSET_NAMES"; then
+              CONFLICTS+=("$name")
+            fi
+          done
+          if [ "${#CONFLICTS[@]}" -gt 0 ]; then
+            printf '::error::Refusing to upload; these asset names already exist on release %s: %s\n' "$TAG" "${CONFLICTS[*]}"
+            exit 1
+          fi
+
+          # Deliberately omit --clobber: a collision appearing after preflight
+          # must fail, never replace or delete the existing release asset.
+          gh release upload "$TAG" "${FILES[@]}"
+
+          # Only publish the draft this run created, after checking every asset.
+          # On failure it remains a draft for safe manual recovery.
+          if [ "$CREATED_DRAFT" = true ]; then
+            gh release view "$TAG" --json assets --jq '.assets[].name' > "$ASSET_NAMES"
+            for file in "${FILES[@]}"; do
+              grep -Fxq -- "${file##*/}" "$ASSET_NAMES" || {
+                echo "::error::Uploaded asset missing: ${file##*/}; leaving draft unpublished"
+                exit 1
+              }
+            done
+            gh release edit "$TAG" --draft=false
           fi
