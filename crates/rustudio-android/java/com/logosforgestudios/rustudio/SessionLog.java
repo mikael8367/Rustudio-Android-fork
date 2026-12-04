@@ -14,10 +14,10 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 /** Background, process-scoped logcat capture. No access to other apps' logs. */
-final class SessionLog {
+public final class SessionLog {
     private static boolean started;
 
-    static synchronized void start(Context context) {
+    public static synchronized void start(Context context) {
         if (started || context == null) return;
         started = true;
         Context app = context.getApplicationContext();
