@@ -208,10 +208,16 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) c: 
         let groups: Vec<_> = batches
             .iter()
             .map(|(_, id)| {
-                let view = renderer
-                    .texture(id)
-                    .and_then(|t| t.texture.as_ref())
-                    .map(|t| t.create_view(&Default::default()));
+                // The default id always uses the white fallback below, so a
+                // renderer texture view for it would be created and discarded.
+                let view = if *id == egui::TextureId::default() {
+                    None
+                } else {
+                    renderer
+                        .texture(id)
+                        .and_then(|t| t.texture.as_ref())
+                        .map(|t| t.create_view(&Default::default()))
+                };
                 d.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &self.layout,
