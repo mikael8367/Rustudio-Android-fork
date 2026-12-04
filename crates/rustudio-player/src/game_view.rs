@@ -639,8 +639,12 @@ impl Game {
             // On Android Playtest, skip periodic lightgrid/lightocc voxel rebuilds on
             // pure CFrame moves (characters, NPCs, physics parts) to eliminate 0.5s/1.5s
             // main-thread + GPU 3D-texture stutter spikes (structural/lighting edits still rebuild).
-            let non_char_moved = !(cfg!(target_os = "android") && self.is_playing());
-            if non_char_moved {
+            if cfg!(target_os = "android") {
+                if !self.is_playing() {
+                    // Coalesce editor movements and rebuild after they settle.
+                    self.lighting.edit_move_at = Some(rustudio_core::sim_clock::now());
+                }
+            } else {
                 self.lighting.lightgrid_moves = true;
                 self.lighting.lightocc_dirty = true;
             }
@@ -2363,6 +2367,20 @@ impl Game {
             let _s = rustudio_core::bench::scope("vp_sync_draws");
             self.sync_draws();
         }
+        // Keep the current light grids while parts are moving on Android.
+        // Schedule a frame even when the editor is idle so the final position
+        // is eventually reflected in both grids.
+        if let Some(at) = self.lighting.edit_move_at {
+            let delay = std::time::Duration::from_millis(300);
+            let elapsed = rustudio_core::sim_clock::since(at);
+            if elapsed >= delay {
+                self.lighting.edit_move_at = None;
+                self.lighting.lightgrid_moves = true;
+                self.lighting.lightocc_dirty = true;
+            } else {
+                ctx.request_repaint_after(delay - elapsed);
+            }
+        }
         if std::mem::take(&mut self.scene.terrain_dirty) {
             self.lighting.viewport_cache_key = None;
             self.sync_terrain();
@@ -3565,6 +3583,8 @@ pub struct LightingState {
     terrain_brush_at: Option<std::time::Instant>,
     /// Only parts moved since (refreshed every LIGHTGRID_MOVES_REFRESH_S).
     lightgrid_moves: bool,
+    /// Last Android editor movement awaiting a coalesced lighting refresh.
+    edit_move_at: Option<std::time::Instant>,
     /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
     lightgrid_hull_boxes: std::collections::HashMap<(String, u32), Vec<(Vec3, Vec3)>>,
     lightgrid_terrain: Option<([i32; 3], Option<std::sync::Arc<Vec<u8>>>)>,
