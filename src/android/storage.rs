@@ -1936,10 +1936,22 @@ pub unsafe fn import_uri_from(activity: *mut ndk_sys::ANativeActivity, uri: &str
     import_uri_with(uri, &|f| unsafe { super::jni::with_native_activity(activity, f) })
 }
 
-/// A JNI call made with some Activity: the name and the bytes of a URI.
-type Fetch<'a> = &'a mut dyn FnMut(&mut jni::Env, &jni::objects::JObject) -> jni::errors::Result<(Option<String>, Vec<u8>)>;
+/// Hard ceiling for a single provider-backed import. Copies are streamed to
+/// disk; only one 64 KiB chunk plus one overflow-detection byte is ever held.
+pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 
-fn import_uri_with(uri: &str, with: &dyn Fn(Fetch<'_>) -> super::jni::Result<(Option<String>, Vec<u8>)>) -> Option<PathBuf> {
+/// The provider metadata plus either a completed byte count or the streaming
+/// error. Keeping the copy error nested lets `with_activity` retain its JNI
+/// exception handling while still reporting disk and size-limit failures.
+type Fetch<'a> = &'a mut dyn FnMut(
+    &mut jni::Env,
+    &jni::objects::JObject,
+) -> jni::errors::Result<(Option<String>, std::result::Result<u64, super::jni::ContentCopyError>)>;
+
+fn import_uri_with(
+    uri: &str,
+    with: &dyn Fn(Fetch<'_>) -> super::jni::Result<(Option<String>, std::result::Result<u64, super::jni::ContentCopyError>)>,
+) -> Option<PathBuf> {
     if let Some(rest) = uri.strip_prefix("file://") {
         let p = PathBuf::from(percent_decode(rest));
         return p.is_file().then_some(p);
@@ -1947,7 +1959,19 @@ fn import_uri_with(uri: &str, with: &dyn Fn(Fetch<'_>) -> super::jni::Result<(Op
     if !uri.starts_with("content://") {
         return None;
     }
-    let (name, bytes) = match with(&mut |env, activity| {
+    let dir = super::data_dir().join("Imported");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::error!("{}: {e}", dir.display());
+        return None;
+    }
+    let mut temp = match ImportTemp::create(&dir) {
+        Ok(temp) => temp,
+        Err(e) => {
+            log::error!("{}: could not create import temporary file: {e}", dir.display());
+            return None;
+        }
+    };
+    let fetched = with(&mut |env, activity| {
         // (a provider without a name column throws: the name is optional,
         // the exception must not stand in the way of the read)
         let name = super::jni::display_name(env, activity, uri).unwrap_or_else(|e| {
@@ -1955,33 +1979,55 @@ fn import_uri_with(uri: &str, with: &dyn Fn(Fetch<'_>) -> super::jni::Result<(Op
             env.exception_clear();
             None
         });
-        let bytes = super::jni::content_bytes(env, activity, uri)?;
-        Ok((name, bytes))
-    }) {
+        let copy = super::jni::copy_content_uri_to_writer(
+            env,
+            activity,
+            uri,
+            temp.file_mut(),
+            MAX_IMPORT_BYTES,
+        );
+        Ok((name, copy))
+    });
+    let (name, copied) = match fetched {
         Ok(x) => x,
         Err(e) => {
             log::error!("{uri}: {e}");
             return None;
         }
     };
-    let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| "place.rbxl".to_string());
-    let dir = super::data_dir().join("Imported");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        log::error!("{}: {e}", dir.display());
+    let size = match copied {
+        Ok(size) => size,
+        Err(e) => {
+            log::error!("{uri}: import stream failed: {e}");
+            return None;
+        }
+    };
+    if let Err(e) = std::io::Write::flush(temp.file_mut()) {
+        log::error!("{}: could not flush import temporary file: {e}", temp.path.display());
         return None;
     }
-    // The same file handed over again (the activity recreated with its
-    // VIEW intent, "Open with" twice) is the copy already made, not
-    // "name (2)": the copies are compared byte for byte.
+    // Close before comparing or moving the file; a failed metadata lookup
+    // also leaves the guard responsible for removing the partial copy.
+    let temp_file = temp.file.take().expect("temporary file is open");
+    drop(temp_file);
+    if std::fs::metadata(&temp.path).map(|m| m.len()).ok() != Some(size) {
+        log::error!("{}: imported file size did not match the streamed byte count", temp.path.display());
+        return None;
+    }
+
+    let name = name.filter(|n| !n.is_empty()).unwrap_or_else(|| "place.rbxl".to_string());
     let wanted = dir.join(safe_name(&name));
-    if let Some(same) = same_import(&wanted, &bytes) {
+    // Serialise deduplication and final naming within this process so two
+    // simultaneous imports cannot pick and overwrite the same destination.
+    let _guard = IMPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(same) = same_import(&wanted, &temp.path, size) {
         log::info!("{name} is already imported as {}", same.display());
         return Some(same);
     }
     let path = unique_path(&wanted);
-    match std::fs::write(&path, &bytes) {
+    match temp.commit(&path) {
         Ok(()) => {
-            log::info!("imported {} bytes to {}", bytes.len(), path.display());
+            log::info!("imported {size} bytes to {}", path.display());
             Some(path)
         }
         Err(e) => {
@@ -1991,15 +2037,91 @@ fn import_uri_with(uri: &str, with: &dyn Fn(Fetch<'_>) -> super::jni::Result<(Op
     }
 }
 
-/// Among `p` and its `p (n)` copies, the one holding exactly `bytes`.
-fn same_import(p: &Path, bytes: &[u8]) -> Option<PathBuf> {
+static IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static IMPORT_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// An exclusively-created same-directory temporary file. It is deleted on
+/// every early return (provider error, oversize input, write failure, etc.);
+/// cleanup also removes the temporary name after a successful hard link.
+struct ImportTemp {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    committed: bool,
+}
+
+impl ImportTemp {
+    fn create(dir: &Path) -> std::io::Result<Self> {
+        use std::fs::OpenOptions;
+        for _ in 0..128 {
+            let serial = IMPORT_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.join(format!(".rustudio-import-{}-{serial}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).read(true).create_new(true).open(&path) {
+                Ok(file) => return Ok(Self { path, file: Some(file), committed: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate a unique import temporary file"))
+    }
+
+    fn file_mut(&mut self) -> &mut std::fs::File {
+        self.file.as_mut().expect("temporary file is open")
+    }
+
+    fn commit(mut self, destination: &Path) -> std::io::Result<()> {
+        self.file.take();
+        // The temporary file is in the same private directory. Linking fails
+        // if destination exists, unlike rename which could overwrite it.
+        std::fs::hard_link(&self.path, destination)?;
+        // Drop removes the temporary name even after a successful link.
+        Ok(())
+    }
+}
+
+impl Drop for ImportTemp {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.committed {
+            if let Err(e) = std::fs::remove_file(&self.path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("{}: could not remove partial import: {e}", self.path.display());
+                }
+            }
+        }
+    }
+}
+
+/// Among `p` and its `p (n)` copies, the one holding the same streamed file.
+/// Comparisons use fixed-size buffers rather than loading existing imports.
+fn same_import(p: &Path, candidate: &Path, size: u64) -> Option<PathBuf> {
     let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let dir = p.parent().unwrap_or(Path::new("."));
     std::iter::once(p.to_path_buf())
         .chain((2..100).map(|n| dir.join(format!("{stem} ({n}){ext}"))))
         .take_while(|c| c.exists())
-        .find(|c| std::fs::metadata(c).is_ok_and(|m| m.len() == bytes.len() as u64) && std::fs::read(c).is_ok_and(|b| b == bytes))
+        .find(|c| std::fs::metadata(c).is_ok_and(|m| m.len() == size) && files_equal(c, candidate, size))
+}
+
+fn files_equal(left: &Path, right: &Path, size: u64) -> bool {
+    use std::io::Read;
+    let (Ok(mut left), Ok(mut right)) = (std::fs::File::open(left), std::fs::File::open(right)) else {
+        return false;
+    };
+    let mut left_buf = [0u8; 64 * 1024];
+    let mut right_buf = [0u8; 64 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = remaining.min(left_buf.len() as u64) as usize;
+        if left.read_exact(&mut left_buf[..n]).is_err() || right.read_exact(&mut right_buf[..n]).is_err() {
+            return false;
+        }
+        if left_buf[..n] != right_buf[..n] {
+            return false;
+        }
+        remaining -= n as u64;
+    }
+    true
 }
 
 // ------------------------------------------------------ opened while running
@@ -2253,5 +2375,52 @@ mod tests {
         set_saf_picker_result(parse_saf_callback_payload("", |_| None));
         assert_eq!(take_saf_picker_result(), Some(Ok(Vec::new())));
         assert_eq!(take_saf_picker_result(), None);
+    }
+
+    fn temp_test_dir() -> PathBuf {
+        let serial = IMPORT_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rustudio-import-test-{}-{serial}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn import_temp_is_removed_unless_committed() {
+        let dir = temp_test_dir();
+        let temp_path;
+        {
+            let mut temp = ImportTemp::create(&dir).unwrap();
+            temp_path = temp.path.clone();
+            std::io::Write::write_all(temp.file_mut(), b"partial").unwrap();
+        }
+        assert!(!temp_path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn commit_never_overwrites_existing_destination() {
+        let dir = temp_test_dir();
+        let target = dir.join("place.rbxl");
+        std::fs::write(&target, b"original").unwrap();
+        let mut temp = ImportTemp::create(&dir).unwrap();
+        let temp_path = temp.path.clone();
+        std::io::Write::write_all(temp.file_mut(), b"new").unwrap();
+        assert_eq!(temp.commit(&target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert!(!temp_path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dedup_compares_streamed_file_contents() {
+        let dir = temp_test_dir();
+        let wanted = dir.join("place.rbxl");
+        let candidate = dir.join("incoming.tmp");
+        std::fs::write(&wanted, b"same contents").unwrap();
+        std::fs::write(&candidate, b"same contents").unwrap();
+        assert_eq!(same_import(&wanted, &candidate, 13), Some(wanted.clone()));
+        std::fs::write(&candidate, b"different!").unwrap();
+        assert_eq!(same_import(&wanted, &candidate, 13), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -7,6 +7,7 @@
 //! whichever thread asks (the thread is attached if it wasn't) and a Java
 //! exception comes back as an `Err`, never as a crash.
 
+use std::io::{self, Write};
 use std::sync::Mutex;
 
 use jni::objects::{JObject, JValue};
@@ -536,56 +537,240 @@ pub fn network_available() -> Option<bool> {
 
 // ------------------------------------------------------------------ files
 
-/// `ContentResolver.openInputStream(Uri.parse(uri))` read to the end: a
-/// file the system picker or a share sheet handed over as a `content:` URI.
+/// `ContentResolver.openInputStream(Uri.parse(uri))` read into memory.
+/// Kept for callers that need bytes, but capped to the same maximum as imports.
 pub fn read_content_uri(uri: &str) -> Result<Vec<u8>> {
     with_activity(|env, activity| content_bytes(env, activity, uri))
 }
 
-/// [`read_content_uri`] with the Activity at hand.
+/// [`read_content_uri`] with the Activity at hand. Unlike the import path,
+/// this compatibility helper returns bytes, so it is deliberately bounded.
 pub fn content_bytes(env: &mut Env, activity: &JObject, uri: &str) -> jni::errors::Result<Vec<u8>> {
-    {
-        let juri = env.new_string(uri)?;
-        let uri = env
-            .call_static_method(jni_str!("android/net/Uri"), jni_str!("parse"), jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"), &[JValue::Object(&juri)])?
-            .l()?;
-        let resolver = env
-            .call_method(activity, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?
-            .l()?;
-        let stream = env
+    let mut out = Vec::new();
+    let copied = copy_content_uri_to_writer(
+        env,
+        activity,
+        uri,
+        &mut out,
+        super::storage::MAX_IMPORT_BYTES,
+    );
+    match copied {
+        Ok(_) => Ok(out),
+        Err(ContentCopyError::Jni(error)) => Err(error),
+        Err(_) => Err(jni::errors::Error::NullPtr("content URI copy failed or exceeded size limit")),
+    }
+}
+
+/// Failure while streaming a provider URI. `LimitExceeded` is intentionally
+/// separate so callers can report a useful message without retaining input.
+#[derive(Debug)]
+pub enum ContentCopyError {
+    Jni(jni::errors::Error),
+    Io(io::Error),
+    LimitExceeded { limit: u64 },
+}
+
+impl std::fmt::Display for ContentCopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Jni(error) => write!(f, "{error}"),
+            Self::Io(error) => write!(f, "{error}"),
+            Self::LimitExceeded { limit } => write!(f, "file exceeds the {limit}-byte import limit"),
+        }
+    }
+}
+
+impl From<jni::errors::Error> for ContentCopyError {
+    fn from(error: jni::errors::Error) -> Self { Self::Jni(error) }
+}
+
+impl From<io::Error> for ContentCopyError {
+    fn from(error: io::Error) -> Self { Self::Io(error) }
+}
+
+/// Streams a content URI to `writer` in fixed-size chunks, reading at most
+/// one byte beyond `max_bytes` to distinguish an exact-limit file from a
+/// larger one. The caller owns the destination and removes it on any error.
+pub fn copy_content_uri_to_writer(
+    env: &mut Env,
+    activity: &JObject,
+    uri: &str,
+    writer: &mut dyn Write,
+    max_bytes: u64,
+) -> std::result::Result<u64, ContentCopyError> {
+    let result = copy_content_uri_to_writer_inner(env, activity, uri, writer, max_bytes);
+    // The caller may be running on the Java main thread, where leaving even
+    // a caught setup/close exception pending can break subsequent JNI calls.
+    if env.exception_check() {
+        let caught = env.exception_catch();
+        if result.is_ok() {
+            if let Err(error) = caught {
+                return Err(ContentCopyError::Jni(error));
+            }
+        }
+    }
+    result
+}
+
+fn copy_content_uri_to_writer_inner(
+    env: &mut Env,
+    activity: &JObject,
+    uri: &str,
+    writer: &mut dyn Write,
+    max_bytes: u64,
+) -> std::result::Result<u64, ContentCopyError> {
+    let juri = env.new_string(uri)?;
+    let parsed_uri = env
+        .call_static_method(
+            jni_str!("android/net/Uri"),
+            jni_str!("parse"),
+            jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+            &[JValue::Object(&juri)],
+        )?
+        .l()?;
+    let resolver = env
+        .call_method(activity, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?
+        .l()?;
+    // Allocate buffers before opening the provider stream so allocation
+    // failures cannot leak an already-open stream.
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let chunk = env.new_byte_array(CHUNK_SIZE as i32)?;
+    let mut jni_buf = vec![0i8; CHUNK_SIZE];
+    let mut transfer_buf = vec![0u8; CHUNK_SIZE];
+    let stream = env
+        .call_method(
+            &resolver,
+            jni_str!("openInputStream"),
+            jni_sig!("(Landroid/net/Uri;)Ljava/io/InputStream;"),
+            &[JValue::Object(&parsed_uri)],
+        )?
+        .l()?;
+    if stream.is_null() {
+        return Err(ContentCopyError::Jni(jni::errors::Error::NullPtr("openInputStream")));
+    }
+    let copied = copy_chunks_limited(writer, max_bytes, &mut transfer_buf, |buf| {
+        let n = env
             .call_method(
-                &resolver,
-                jni_str!("openInputStream"),
-                jni_sig!("(Landroid/net/Uri;)Ljava/io/InputStream;"),
-                &[JValue::Object(&uri)],
+                &stream,
+                jni_str!("read"),
+                jni_sig!("([BII)I"),
+                &[JValue::Object(&chunk), JValue::Int(0), JValue::Int(buf.len() as i32)],
             )?
-            .l()?;
-        if stream.is_null() {
-            return Err(jni::errors::Error::NullPtr("openInputStream"));
+            .i()?;
+        if n < 0 {
+            return Ok(0);
         }
-        let res = (|| -> jni::errors::Result<Vec<u8>> {
-            let mut out = Vec::new();
-            let chunk = env.new_byte_array(1 << 16)?;
-            let mut buf = vec![0i8; 1 << 16];
-            loop {
-                let n = env.call_method(&stream, jni_str!("read"), jni_sig!("([B)I"), &[JValue::Object(&chunk)])?.i()?;
-                if n <= 0 {
-                    break;
-                }
-                let n = n as usize;
-                chunk.get_region(env, 0, &mut buf[..n])?;
-                out.extend(buf[..n].iter().map(|b| *b as u8));
-            }
-            Ok(out)
-        })();
-        let close_res = env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[]);
-        match res {
-            Ok(out) => {
-                close_res?;
-                Ok(out)
-            }
-            Err(e) => Err(e),
+        if n == 0 {
+            return Err(ContentCopyError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "InputStream.read returned zero bytes",
+            )));
         }
+        let n = n as usize;
+        if n > buf.len() || n > jni_buf.len() {
+            return Err(ContentCopyError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "InputStream.read returned an invalid byte count",
+            )));
+        }
+        chunk.get_region(env, 0, &mut jni_buf[..n])?;
+        for (dst, src) in buf[..n].iter_mut().zip(&jni_buf[..n]) {
+            *dst = *src as u8;
+        }
+        Ok(n)
+    });
+
+    // A provider read may have left a Java exception pending. Clear it before
+    // attempting close so the cleanup call itself is not rejected; the read
+    // error is already preserved in `copied`.
+    if env.exception_check() {
+        let _ = env.exception_catch();
+    }
+    // Always close the provider stream, including on limit, read or disk errors.
+    let close_result = env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[]);
+    match copied {
+        Err(error) => Err(error),
+        Ok(size) => {
+            close_result?;
+            Ok(size)
+        }
+    }
+}
+
+fn copy_chunks_limited(
+    writer: &mut dyn Write,
+    max_bytes: u64,
+    buffer: &mut [u8],
+    mut read_chunk: impl FnMut(&mut [u8]) -> std::result::Result<usize, ContentCopyError>,
+) -> std::result::Result<u64, ContentCopyError> {
+    let mut total = 0u64;
+    if buffer.is_empty() {
+        return Err(ContentCopyError::Io(io::Error::new(io::ErrorKind::InvalidInput, "empty copy buffer")));
+    }
+    loop {
+        // Once at the limit, ask for a single byte only to detect overflow.
+        let remaining = max_bytes.saturating_sub(total);
+        let request = if remaining == 0 { 1 } else { remaining.min(buffer.len() as u64) as usize };
+        let n = read_chunk(&mut buffer[..request])?;
+        if n == 0 {
+            return Ok(total);
+        }
+        if n > request || (n as u64) > remaining {
+            return Err(ContentCopyError::LimitExceeded { limit: max_bytes });
+        }
+        writer.write_all(&buffer[..n])?;
+        total = total.checked_add(n as u64).ok_or(ContentCopyError::LimitExceeded { limit: max_bytes })?;
+    }
+}
+
+#[cfg(test)]
+mod content_copy_tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    fn copy(input: &[u8], limit: u64) -> std::result::Result<(Vec<u8>, u64), ContentCopyError> {
+        let mut source = Cursor::new(input);
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let size = copy_chunks_limited(&mut output, limit, &mut buffer, |buf| {
+            source.read(buf).map_err(ContentCopyError::Io)
+        })?;
+        Ok((output, size))
+    }
+
+    #[test]
+    fn streams_up_to_limit_and_accepts_exact_limit() {
+        assert_eq!(copy(b"12345", 5).unwrap(), (b"12345".to_vec(), 5));
+        assert_eq!(copy(b"", 0).unwrap(), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn rejects_first_byte_over_limit_without_writing_it() {
+        let mut source = Cursor::new(b"123456");
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let err = copy_chunks_limited(&mut output, 5, &mut buffer, |buf| {
+            source.read(buf).map_err(ContentCopyError::Io)
+        }).unwrap_err();
+        assert!(matches!(err, ContentCopyError::LimitExceeded { limit: 5 }));
+        assert_eq!(output, b"12345");
+    }
+
+    #[test]
+    fn writer_failure_is_returned() {
+        struct FailWriter;
+        impl Write for FailWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::Other, "disk full"))
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let mut source = Cursor::new(b"x");
+        let mut buffer = [0u8; 64 * 1024];
+        let result = copy_chunks_limited(&mut FailWriter, 5, &mut buffer, |buf| {
+            source.read(buf).map_err(ContentCopyError::Io)
+        });
+        assert!(matches!(result, Err(ContentCopyError::Io(_))));
     }
 }
 
