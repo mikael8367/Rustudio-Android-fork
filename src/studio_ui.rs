@@ -133,6 +133,17 @@ pub struct UiState {
     pub play_full: bool,
     pub grid_size: f32,
     pub about: bool,
+    /// Android-only in-app browser for private diagnostic logs.
+    #[cfg(target_os = "android")]
+    pub logs_viewer_open: bool,
+    #[cfg(target_os = "android")]
+    pub logs_viewer_files: Vec<String>,
+    #[cfg(target_os = "android")]
+    pub logs_viewer_selected: Option<String>,
+    #[cfg(target_os = "android")]
+    pub logs_viewer_text: String,
+    #[cfg(target_os = "android")]
+    pub logs_viewer_error: Option<String>,
     /// View > GPU Driver (src/graphics_settings.rs).
     pub graphics_settings: bool,
     /// File > Studio Settings (src/studio_settings.rs).
@@ -172,6 +183,16 @@ impl Default for UiState {
             },
             grid_size: rustudio_core::mech::GRID_SPACING,
             about: false,
+            #[cfg(target_os = "android")]
+            logs_viewer_open: false,
+            #[cfg(target_os = "android")]
+            logs_viewer_files: Vec::new(),
+            #[cfg(target_os = "android")]
+            logs_viewer_selected: None,
+            #[cfg(target_os = "android")]
+            logs_viewer_text: String::new(),
+            #[cfg(target_os = "android")]
+            logs_viewer_error: None,
             graphics_settings: false,
             studio_settings: Default::default(),
             insert_popup: None,
@@ -443,6 +464,9 @@ pub const HELP: &[M] = &[
     S,
     I("Start Studio Tour", "", "studio_tour"),
     S,
+    #[cfg(target_os = "android")]
+    I("View Logs…", "", "logs_folder"),
+    #[cfg(not(target_os = "android"))]
     I("Open Logs Folder", "", "logs_folder"),
 ];
 
