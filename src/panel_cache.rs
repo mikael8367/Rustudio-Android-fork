@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use egui::{Context, Event, Id, Rect, Style, Ui, UiSnapshot, Vec2};
 use rbx_dom_weak::types::Ref;
-use rustudio_core::doc::Mark;
 use rustudio_engine::runtime::{RunMode, Side};
 
 use crate::app::{Editor, Tab};
+
+#[path = "panel_cache_marks.rs"]
+mod panel_cache_marks;
 
 #[derive(Default)]
 pub(crate) struct Panels {
@@ -219,10 +221,7 @@ impl Editor {
                 // and resolve reference names using the tree revision above.
                 if doc.class_of(first).is_some_and(|class| class == "Model")
                     || !doc.marks_since(*journal).is_some_and(|marks| {
-                        !marks.iter().any(|mark| match *mark {
-                            Mark::Prop(r, _) => selection.contains(&r),
-                            Mark::Tree(_) => true,
-                        })
+                        !panel_cache_marks::has_relevant_change(marks, selection)
                     })
                 {
                     return false;
