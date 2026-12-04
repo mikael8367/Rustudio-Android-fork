@@ -2666,6 +2666,11 @@ impl Gui {
                                     super::share().pressed = None;
                                 }
                                 self.events.push(GuiEvent::GuiStateChanged(pr));
+                                // A scroll cancels the button press; release bindings
+                                // immediately without treating the gesture as a click.
+                                if self.hits.iter().any(|h| h.r == pr && h.button) {
+                                    self.events.push(GuiEvent::Fire(pr, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
+                                }
                             }
                             let tot_dx = x - f.start.0;
                             let tot_dy = y - f.start.1;
@@ -2735,19 +2740,16 @@ impl Gui {
                             super::share().pressed = self.any_pressed();
                         }
                         self.events.push(GuiEvent::GuiStateChanged(pr));
-                        if t.state == TouchState::End {
-                            if let Some(h) = self.hits.iter().find(|h| h.r == pr && h.button).cloned() {
-                                self.events.push(GuiEvent::Fire(pr, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                                let top = under.iter().rev().find(|h| h.textbox || h.active || h.button || h.drag);
-                                // (a finger that scrolled the list the button
-                                // is in was scrolling, not clicking)
-                                if top.is_some_and(|t| t.r == pr) && !f.scrolled {
-                                    self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
-                                    if h.active {
-                                        self.events.push(GuiEvent::Fire(pr, "Activated", vec![input(TouchState::End, dx, dy), GuiArg::Num(1.0)]));
-                                    }
-                                    self.last_click = Some(pr);
+                        if let Some(h) = self.hits.iter().find(|h| h.r == pr && h.button).cloned() {
+                            // Cancellation must release bindings too, but never click.
+                            self.events.push(GuiEvent::Fire(pr, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
+                            let top = under.iter().rev().find(|h| h.textbox || h.active || h.button || h.drag);
+                            if t.state == TouchState::End && top.is_some_and(|t| t.r == pr) && !f.scrolled {
+                                self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
+                                if h.active {
+                                    self.events.push(GuiEvent::Fire(pr, "Activated", vec![input(TouchState::End, dx, dy), GuiArg::Num(1.0)]));
                                 }
+                                self.last_click = Some(pr);
                             }
                         }
                     }
@@ -4793,6 +4795,26 @@ mod touch_scroll_tests {
         }
     }
 
+    #[test]
+    fn cancelled_touch_releases_button_without_activation() {
+        let button = Ref::new();
+        let mut gui = Gui { input_inset: Some(0.0), ..Gui::default() };
+        gui.hits.push(hit(button, 0.0, 0.0, 200.0, 100.0, true, false));
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let touch = |state| GuiTouch { id: 7, state, pos: Pos2::new(50.0, 50.0) };
+        gui.touch_input(&[touch(TouchState::Begin)], rect);
+        gui.events.clear();
+        let out = gui.touch_input(&[touch(TouchState::Cancel)], rect);
+        assert_eq!(out.len(), 1);
+        let names: Vec<&str> = gui.events.iter().filter_map(|e| match e {
+            GuiEvent::Fire(r, n, _) if *r == button => Some(*n),
+            _ => None,
+        }).collect();
+        assert_eq!(names.iter().filter(|n| **n == "MouseButton1Up").count(), 1, "{names:?}");
+        assert!(!names.contains(&"MouseButton1Click") && !names.contains(&"Activated") && !names.contains(&"TouchTap"), "{names:?}");
+        assert!(!gui.touch_down());
+    }
+
     /// A finger dragged over a ScrollingFrame scrolls it (the canvas
     /// follows the finger, then keeps going when the finger leaves moving),
     /// and the button it landed on in the list is not clicked by the lift.
@@ -4817,13 +4839,14 @@ mod touch_scroll_tests {
             _ => None,
         }).collect();
         assert_eq!(drags, vec![[0.0, 20.0], [0.0, 10.0]], "{:?}", gui.events);
+        assert_eq!(gui.events.iter().filter(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Up", _) if *r == button)).count(), 1);
         gui.events.clear();
         gui.touch_input(&[touch(TouchState::End, 100.0, 10.0)], rect);
         let names: Vec<&str> = gui.events.iter().filter_map(|e| match e {
             GuiEvent::Fire(r, n, _) if *r == button => Some(*n),
             _ => None,
         }).collect();
-        assert!(names.contains(&"MouseButton1Up") && !names.contains(&"MouseButton1Click") && !names.contains(&"Activated"), "{names:?}");
+        assert!(!names.contains(&"MouseButton1Up") && !names.contains(&"MouseButton1Click") && !names.contains(&"Activated"), "{names:?}");
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fling(r, [_, vy]) if *r == sf && *vy > 0.0)), "{:?}", gui.events);
         assert!(gui.touch_fingers.is_empty());
 
