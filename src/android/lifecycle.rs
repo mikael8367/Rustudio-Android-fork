@@ -26,6 +26,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use jni::objects::{JClass, JValue};
+use jni::{jni_sig, jni_str};
+
 /// The editor's egui context, for the hook's close request.
 static CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 /// The glue's own `onDestroy`.
@@ -46,6 +49,72 @@ pub static LOOP_DONE: AtomicBool = AtomicBool::new(false);
 static LOOP_OWNED: AtomicBool = AtomicBool::new(false);
 /// How long the hook gives the loop to close on its own.
 const GRACE: Duration = Duration::from_millis(1500);
+
+/// Starts the app-process log collector through the Activity's own class
+/// loader. `FindClass` is not suitable here: this entry point is native code
+/// attached on the framework thread, where Android may expose only the boot
+/// class loader.
+fn start_session_log(activity: *mut ndk_sys::ANativeActivity) {
+    // SAFETY: called from `hook` while the framework's ANativeActivity and
+    // its global Java Activity reference are still live.
+    let result = unsafe {
+        super::jni::with_native_activity(activity, |env, java_activity| {
+            let started = (|| -> jni::errors::Result<bool> {
+                let loader = env
+                    .call_method(
+                        java_activity,
+                        jni_str!("getClassLoader"),
+                        jni_sig!("()Ljava/lang/ClassLoader;"),
+                        &[],
+                    )?
+                    .l()?;
+                if loader.is_null() {
+                    return Ok(false);
+                }
+
+                let name = env.new_string("com.logosforgestudios.rustudio.SessionLog")?;
+                let class_object = env
+                    .call_method(
+                        &loader,
+                        jni_str!("loadClass"),
+                        jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                        &[JValue::Object(&name)],
+                    )?
+                    .l()?;
+                if class_object.is_null() {
+                    return Ok(false);
+                }
+
+                // `loadClass` returns java.lang.Class as an object; cast its
+                // JNI handle to JClass without creating/deleting a reference.
+                let class_raw = class_object.as_raw();
+                let session_log = unsafe { env.as_cast_raw::<JClass>(&class_raw)? };
+                env.call_static_method(
+                    &*session_log,
+                    jni_str!("start"),
+                    jni_sig!("(Landroid/content/Context;)V"),
+                    &[JValue::Object(java_activity)],
+                )?;
+                Ok(true)
+            })();
+
+            // A Java exception must not remain pending on this native
+            // thread. Capture/clear it and report it through the Result.
+            if env.exception_check() {
+                if let Err(error) = env.exception_catch() {
+                    return Err(error);
+                }
+            }
+            started
+        })
+    };
+
+    match result {
+        Ok(true) => log::info!("Android session log collector started"),
+        Ok(false) => log::warn!("Android session log collector did not start: missing class loader or class"),
+        Err(error) => log::warn!("Android session log collector unavailable: {error}"),
+    }
+}
 
 /// Keeps the context the hook will close.
 pub fn note_context(ctx: &egui::Context) {
@@ -100,6 +169,7 @@ pub unsafe fn hook(activity: *mut std::ffi::c_void) {
         *ORIGINAL_LOW_MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = (*callbacks).onLowMemory;
         (*callbacks).onLowMemory = Some(on_low_memory);
     }
+    start_session_log(activity);
     LOOP_OWNED.store(true, Ordering::SeqCst);
     log::info!("destroy hook installed");
 }
