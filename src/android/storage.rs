@@ -2070,10 +2070,22 @@ impl ImportTemp {
 
     fn commit(mut self, destination: &Path) -> std::io::Result<()> {
         self.file.take();
-        // The temporary file is in the same private directory. Linking fails
-        // if destination exists, unlike rename which could overwrite it.
-        std::fs::hard_link(&self.path, destination)?;
-        // Drop removes the temporary name even after a successful link.
+        match std::fs::hard_link(&self.path, destination) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {} // Android shared-storage FUSE may not support hard links.
+        }
+        // Reserve the destination exclusively; never truncate an existing file.
+        // Shared-storage FUSE uses this bounded-memory copy if linking fails.
+        let mut source = std::fs::File::open(&self.path)?;
+        let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(destination)?;
+        let copied = std::io::copy(&mut source, &mut target)
+            .and_then(|_| std::io::Write::flush(&mut target));
+        drop(target);
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(destination);
+            return Err(error);
+        }
         Ok(())
     }
 }
