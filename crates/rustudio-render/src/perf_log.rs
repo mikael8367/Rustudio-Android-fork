@@ -95,13 +95,13 @@ impl PerfLog {
             self.unasked += 1;
             return;
         }
-        let mut seen: Vec<(&'static str, u32)> = Vec::with_capacity(causes.len());
-        for c in causes {
+        for (index, c) in causes.iter().enumerate() {
             let key = (c.file, c.line);
-            if seen.contains(&key) {
+            // Repaint causes are normally few; checking only this frame's
+            // prefix avoids allocating a temporary Vec every Android frame.
+            if causes[..index].iter().any(|previous| (previous.file, previous.line) == key) {
                 continue;
             }
-            seen.push(key);
             match self.causes.iter_mut().find(|e| e.0 == key) {
                 Some(e) => e.1 += 1,
                 None => self.causes.push((key, 1)),
