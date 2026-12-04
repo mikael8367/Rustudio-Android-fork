@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// GitHub's latest release: never a draft or a pre-release, so a stable
 /// build is only ever offered stable releases.
-const FEED: &str = "https://api.github.com/repos/GoyDevv/Rustudio-Android/releases/latest";
+const FEED: &str = "https://api.github.com/repos/mikael8367/Rustudio-Android-fork/releases/latest";
 const SNOOZE: Duration = Duration::from_secs(12 * 3600);
 
 #[derive(Clone)]
@@ -643,7 +643,8 @@ impl Updater {
         *self.stage.lock().unwrap() = Stage::Downloading(r.clone());
         let s = self.stage.clone();
         let progress = self.progress.clone();
-        std::thread::Builder::new()
+        let failed_release = r.clone();
+        if let Err(e) = std::thread::Builder::new()
             .name("update install".into())
             .spawn(move || {
                 let next = match install(&r, &progress) {
@@ -655,7 +656,9 @@ impl Updater {
                 };
                 *s.lock().unwrap() = next;
             })
-            .ok();
+        {
+            *self.stage.lock().unwrap() = Stage::Failed(failed_release, format!("Failed to start updater: {e}"));
+        }
     }
 }
 
@@ -674,8 +677,8 @@ fn agent() -> ureq::Agent {
     )
 }
 
-fn get(url: &str) -> Result<Vec<u8>, String> {
-    let (status, bytes) = rustudio_account::http::retry_idempotent(
+fn get_status(url: &str) -> Result<(u16, Vec<u8>), String> {
+    rustudio_account::http::retry_idempotent(
         None,
         |_| {
             let mut resp = agent().get(url).call()?;
@@ -688,7 +691,11 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
         },
         |(status, _)| Some(*status),
     )
-    .map_err(|e| format!("{url}: {e}"))?;
+    .map_err(|e| format!("{url}: {e}"))
+}
+
+fn get(url: &str) -> Result<Vec<u8>, String> {
+    let (status, bytes) = get_status(url)?;
     if !(200..300).contains(&status) {
         return Err(format!("{url}: HTTP {status}"));
     }
@@ -863,9 +870,63 @@ fn asset_suffix() -> Option<&'static str> {
     }
 }
 
+fn select_android_asset(
+    assets: &[(String, String, Option<u64>)],
+    abi_tag: &str,
+) -> Option<(String, String, Option<u64>)> {
+    assets
+        .iter()
+        .find(|(name, _, _)| {
+            let name = name.to_ascii_lowercase();
+            let is_32bit_x86 = abi_tag == "x86" && name.contains("x86_64");
+            name.ends_with(".apk") && name.contains(abi_tag) && !is_32bit_x86
+        })
+        .or_else(|| {
+            assets.iter().find(|(name, _, _)| {
+                let name = name.to_ascii_lowercase();
+                name.ends_with(".apk") && name.contains("universal")
+            })
+        })
+        .cloned()
+}
+
+fn verify_sha256(name: &str, bytes: &[u8], sums: &str) -> Result<(), String> {
+    let want = sums
+        .lines()
+        .find_map(|line| {
+            let (hash, file) = line.split_once(char::is_whitespace)?;
+            (file.trim().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
+        })
+        .ok_or_else(|| format!("{name} is missing from SHA256SUMS"))?;
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("SHA256SUMS has an invalid digest for {name}"));
+    }
+    let got: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if got != want {
+        return Err(format!("{name}: SHA-256 mismatch (corrupted download). Please try again."));
+    }
+    Ok(())
+}
+
+fn parse_latest_response(status: u16, bytes: &[u8], url: &str) -> Result<Option<serde_json::Value>, String> {
+    // GitHub returns 404 for /releases/latest when a repository has no
+    // published releases. Treat that as "up to date", not a broken app.
+    if status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("{url}: HTTP {status}"));
+    }
+    let feed = serde_json::from_slice(bytes).map_err(|e| format!("{url}: {e}"))?;
+    Ok(Some(feed))
+}
+
 fn check() -> Result<Option<Release>, String> {
     let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| FEED.into());
-    let feed: serde_json::Value = serde_json::from_slice(&get(&url)?).map_err(|e| format!("{url}: {e}"))?;
+    let (status, bytes) = get_status(&url)?;
+    let Some(feed) = parse_latest_response(status, &bytes, &url)? else {
+        return Ok(None);
+    };
     let tag = feed["tag_name"].as_str().ok_or("release without tag_name")?;
     let (Some(latest), Some(ours)) = (version_of(tag), version_of(env!("CARGO_PKG_VERSION"))) else {
         return Err(format!("can't compare versions {tag} and {}", env!("CARGO_PKG_VERSION")));
@@ -898,24 +959,7 @@ fn check() -> Result<Option<Release>, String> {
             "x86" => "x86",
             _ => "universal",
         };
-        assets
-            .iter()
-            .find(|(n, _, _)| {
-                let low = n.to_ascii_lowercase();
-                low.ends_with(".apk") && low.contains(abi_tag)
-            })
-            .or_else(|| {
-                assets.iter().find(|(n, _, _)| {
-                    let low = n.to_ascii_lowercase();
-                    low.ends_with(".apk") && low.contains("universal")
-                })
-            })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|(n, _, _)| n.to_ascii_lowercase().ends_with(".apk"))
-            })
-            .cloned()
+        select_android_asset(&assets, abi_tag)
     } else {
         asset_suffix().and_then(|suf| assets.iter().find(|(n, _, _)| n.ends_with(suf)).cloned())
     };
@@ -937,7 +981,7 @@ fn check() -> Result<Option<Release>, String> {
     };
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
-        page: feed["html_url"].as_str().unwrap_or("https://github.com/GoyDevv/Rustudio-Android/releases").to_string(),
+        page: feed["html_url"].as_str().unwrap_or("https://github.com/mikael8367/Rustudio-Android-fork/releases").to_string(),
         asset,
         asset_size,
         notes,
@@ -1009,6 +1053,7 @@ fn remove_leftovers() {
 #[cfg(target_os = "android")]
 fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
     let (name, url) = r.asset.as_ref().ok_or("No Android APK asset found in this release")?;
+    let sums_url = r.sums.as_deref().ok_or("Release has no Android SHA256SUMS; refusing to install an unverified APK")?;
     let bytes = download(url, progress)?;
     let cache = crate::android::cache_dir();
     let _ = std::fs::create_dir_all(&cache);
@@ -1024,22 +1069,34 @@ fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
             ));
         }
     }
-    if let Some(sums_url) = r.sums.as_deref() {
-        if let Ok(sums_bytes) = get(sums_url) {
-            let sums = String::from_utf8_lossy(&sums_bytes);
-            if let Some(want) = sums.lines().find_map(|l| {
-                let (h, f) = l.split_once(char::is_whitespace)?;
-                (f.trim().trim_start_matches('*') == name.as_str()).then(|| h.to_ascii_lowercase())
-            }) {
-                let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-                if got != want {
-                    return Err(format!("{name}: SHA-256 mismatch (corrupted download). Please try again."));
-                }
-            }
-        }
-    }
+    let sums_bytes = get(sums_url)?;
+    let sums = String::from_utf8_lossy(&sums_bytes);
+    verify_sha256(name, &bytes, &sums)?;
+    // Write to a temporary file then rename, so an interrupted update cannot
+    // leave a truncated APK at the path handed to Android's package installer.
     let apk_path = cache.join("rustudio-update.apk");
-    std::fs::write(&apk_path, &bytes).map_err(|e| format!("Failed to write update APK: {e}"))?;
+    let mut temp_name = apk_path.as_os_str().to_os_string();
+    temp_name.push(format!(".tmp-{}", std::process::id()));
+    let temp_path = PathBuf::from(temp_name);
+    let write_result = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)
+            .map_err(|e| format!("Failed to stage update APK: {e}"))?;
+        file.write_all(&bytes).map_err(|e| format!("Failed to write update APK: {e}"))?;
+        file.sync_all().map_err(|e| format!("Failed to flush update APK: {e}"))?;
+        std::fs::rename(&temp_path, &apk_path).map_err(|e| format!("Failed to finalize update APK: {e}"))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    write_result?;
+    // Use Android's system package installer, which validates the APK
+    // signature and rejects signer mismatches for an in-place app update.
     let status = crate::android::jni::install_apk(&apk_path)
         .map_err(|e| format!("Failed to launch Android installer: {e}"))?;
     if let Some(err) = status.strip_prefix("error:") {
@@ -1137,6 +1194,39 @@ fn unpack_and_swap(data: &[u8], name: &str, stage: &Path, root: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_releases_feed_is_a_clean_no_update_result() {
+        assert_eq!(parse_latest_response(404, b"Not Found", FEED).unwrap(), None);
+        assert!(parse_latest_response(503, b"", FEED).unwrap_err().contains("HTTP 503"));
+        assert!(parse_latest_response(200, b"not json", FEED).is_err());
+    }
+
+    #[test]
+    fn android_asset_selection_never_chooses_another_abi() {
+        let assets = vec![
+            ("rustudio-x86_64.apk".into(), "https://example/x86_64".into(), Some(1)),
+            ("rustudio-x86.apk".into(), "https://example/x86".into(), Some(2)),
+            ("rustudio-arm64-v8a.apk".into(), "https://example/arm64".into(), Some(3)),
+            ("rustudio-universal.apk".into(), "https://example/all".into(), Some(4)),
+        ];
+        assert_eq!(select_android_asset(&assets, "arm64-v8a").unwrap().0, "rustudio-arm64-v8a.apk");
+        assert_eq!(select_android_asset(&assets, "x86").unwrap().0, "rustudio-x86.apk");
+        assert_eq!(select_android_asset(&assets, "x86_64").unwrap().0, "rustudio-x86_64.apk");
+        assert_eq!(select_android_asset(&assets, "armeabi-v7a").unwrap().0, "rustudio-universal.apk");
+        assert_eq!(select_android_asset(&assets[..1], "arm64-v8a"), None);
+    }
+
+    #[test]
+    fn advertised_apk_checksum_is_required_and_verified() {
+        let bytes = b"test apk bytes";
+        let digest: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let sums = format!("{digest}  app.apk\n");
+        assert!(verify_sha256("app.apk", bytes, &sums).is_ok());
+        assert!(verify_sha256("app.apk", b"tampered", &sums).is_err());
+        assert!(verify_sha256("other.apk", bytes, &sums).is_err());
+        assert!(verify_sha256("app.apk", bytes, "bad-hash  app.apk\n").is_err());
+    }
 
     #[test]
     fn versions_compare() {
